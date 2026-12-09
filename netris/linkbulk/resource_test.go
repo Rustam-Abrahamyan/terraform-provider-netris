@@ -381,36 +381,67 @@ func TestBatchSizeSetting(t *testing.T) {
 	}
 }
 
-func TestCreateFailureRollsBackEarlierBatches(t *testing.T) {
+func TestCreateFailureCreatesTheOtherLinks(t *testing.T) {
 	h := newHarness(t, 2, 10)
-	h.c.Fail["swp6@sw1"] = "port is broken"
-	err := h.apply(cfg(many(7), map[string]interface{}{"batch_size": 3}))
-	if err == nil || !strings.Contains(err.Error(), "port is broken") || !strings.Contains(err.Error(), "deleted again") {
-		t.Fatalf("expected the item error and the rollback note, got %v", err)
+	h.c.Fail["swp5@sw1"] = "port is broken"
+	conf := cfg(many(7), map[string]interface{}{"batch_size": 3})
+	err := h.apply(conf)
+	if err == nil || !strings.Contains(err.Error(), "port is broken") || !strings.Contains(err.Error(), "6 of 7 link(s) were created") || !strings.Contains(err.Error(), "terraform untaint") {
+		t.Fatalf("expected the item error and the partial-create note, got %v", err)
 	}
-	if h.state != nil {
-		t.Fatalf("no state expected after a rolled-back create, got %v", h.state.Attributes)
+	if fmt.Sprint(h.c.Batches["POST /api/v2/link/bulk"]) != "[3 3 1]" {
+		t.Fatalf("every batch must be sent: %v", h.c.Batches)
 	}
-	if len(h.c.Links) != 0 {
-		t.Fatalf("links left behind: %d", len(h.c.Links))
+	if h.state == nil || len(h.c.Links) != 6 || len(h.ids()) != 6 || h.links() != 6 {
+		t.Fatalf("the 6 good links must be created and kept in the state: links %d ids %v", len(h.c.Links), h.ids())
 	}
-	if fmt.Sprint(h.c.Batches["POST /api/v2/link/bulk"]) != "[3 3]" {
-		t.Fatalf("third batch must not be sent: %v", h.c.Batches)
+	if _, ok := h.ids()["swp5@sw1|swp5@sw2"]; ok {
+		t.Fatal("the failed link must not be in the state")
+	}
+
+	// After `terraform untaint`, the next apply only adds the missing link.
+	delete(h.c.Fail, "swp5@sw1")
+	before := len(h.c.Batches["DELETE /api/v2/link/bulk"])
+	if err := h.apply(conf); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.c.Links) != 7 || len(h.ids()) != 7 || len(h.c.Batches["DELETE /api/v2/link/bulk"]) != before {
+		t.Fatalf("expected the missing link added and nothing deleted: links %d batches %v", len(h.c.Links), h.c.Batches)
+	}
+	if got := h.c.Batches["POST /api/v2/link/bulk"]; fmt.Sprint(got[len(got)-1]) != "1" {
+		t.Fatalf("only the missing link must be sent: %v", got)
+	}
+	h.refresh()
+	if diff := h.plan(conf); diff != nil && !diff.Empty() {
+		t.Fatalf("expected no changes, got %v", diff.Attributes)
 	}
 }
 
-func TestCreateRejectsExistingLinks(t *testing.T) {
+func TestCreateFailureOfEveryLinkLeavesNoState(t *testing.T) {
+	h := newHarness(t, 2, 8)
+	h.c.Fail["swp1@sw1"] = "port is broken"
+	err := h.apply(cfg([]map[string]interface{}{lnk("swp1@sw1", "swp1@sw2")}, nil))
+	if err == nil || !strings.Contains(err.Error(), "port is broken") || strings.Contains(err.Error(), "untaint") {
+		t.Fatalf("got %v", err)
+	}
+	if h.state != nil || len(h.c.Links) != 0 {
+		t.Fatalf("no state expected when nothing was created: %v", h.state)
+	}
+}
+func TestCreateSkipsExistingLinks(t *testing.T) {
 	h := newHarness(t, 2, 8)
 	h.c.AddLink("swp1@sw2", "swp1@sw1", "enabled")
 	err := h.apply(cfg(base(), nil))
-	if err == nil || !strings.Contains(err.Error(), "already exists") {
-		t.Fatalf("expected a conflict, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "already exists") || !strings.Contains(err.Error(), "2 of 3 link(s) were created") {
+		t.Fatalf("expected a conflict for one link, got %v", err)
 	}
-	if len(h.c.Batches) != 0 {
-		t.Fatal("nothing should be sent")
+	if fmt.Sprint(h.c.Batches["POST /api/v2/link/bulk"]) != "[2]" || len(h.ids()) != 2 {
+		t.Fatalf("the other links must be created: %v ids %v", h.c.Batches, h.ids())
+	}
+	if _, ok := h.ids()["swp1@sw1|swp1@sw2"]; ok {
+		t.Fatal("the existing link must not be adopted")
 	}
 }
-
 func TestDuplicatesAreRejectedBeforeAnyRequest(t *testing.T) {
 	h := newHarness(t, 2, 8)
 	dup := []map[string]interface{}{lnk("swp1@sw1", "swp1@sw2"), lnk("swp1@sw2", "swp1@sw1", "underlay", "disabled")}
@@ -693,21 +724,17 @@ func TestLateCommitIsAdoptedAfterRetryConflicts(t *testing.T) {
 	}
 }
 
-func TestCreateRollbackDeletesLateLinks(t *testing.T) {
+func TestCreateKeepsEarlierBatchesWhenALaterOneFails(t *testing.T) {
 	h := newHarness(t, 2, 8)
 	h.c.Late["POST /api/v2/link/bulk"] = &fake.LateCommit{Skip: 1, Count: bulk.MaxAttempts(), On: "DELETE /api/v2/link/bulk"}
 	err := h.apply(cfg([]map[string]interface{}{lnk("swp1@sw1", "swp1@sw2"), lnk("swp2@sw1", "swp2@sw2")}, map[string]interface{}{"batch_size": 1}))
-	if err == nil || !strings.Contains(err.Error(), "The 2 link(s) created before the failure were deleted again") {
+	if err == nil || !strings.Contains(err.Error(), "1 of 2 link(s) were created") {
 		t.Fatalf("got %v", err)
 	}
-	if h.state != nil || len(h.c.Links) != 0 {
-		t.Fatalf("links left behind: %d", len(h.c.Links))
-	}
-	if fmt.Sprint(h.c.Batches["DELETE /api/v2/link/bulk"]) != "[1 1]" {
-		t.Fatalf("rollback must honour batch_size: %v", h.c.Batches)
+	if len(h.ids()) != 1 || len(h.c.Batches["DELETE /api/v2/link/bulk"]) != 0 {
+		t.Fatalf("the first batch must be kept, not deleted: ids %v batches %v", h.ids(), h.c.Batches)
 	}
 }
-
 func TestLookupRetriesNetworkErrors(t *testing.T) {
 	h := newHarness(t, 2, 8)
 	h.c.Drop["POST /api/v2/link/lookup"] = 2

@@ -462,16 +462,18 @@ func batches(ops []op, size int) [][]op {
 	return out
 }
 
-func create(c *api.Clientset, ops []op, size int, atomic bool, existing *remote, created map[string]int, errs *bulk.Errors) ([]op, error) {
+// create sends the links in batches without atomic requests: a link the
+// controller rejects is reported in errs and every other link, in its own
+// batch and in the batches after it, is still created.
+func create(c *api.Clientset, ops []op, size int, existing *remote, created map[string]int, errs *bulk.Errors) {
 	for _, batch := range batches(ops, size) {
-		if err := createBatch(c, batch, atomic, existing, created, errs); err != nil {
-			return batch, err
+		if err := createBatch(c, batch, existing, created, errs); err != nil {
+			errs.Add("%s", err)
 		}
 	}
-	return nil, nil
 }
 
-func createBatch(c *api.Clientset, batch []op, atomic bool, existing *remote, created map[string]int, errs *bulk.Errors) error {
+func createBatch(c *api.Clientset, batch []op, existing *remote, created map[string]int, errs *bulk.Errors) error {
 	pending := batch
 	ambiguous := false
 	for attempt := 1; len(pending) > 0; attempt++ {
@@ -479,7 +481,7 @@ func createBatch(c *api.Clientset, batch []op, atomic bool, existing *remote, cr
 		for i, o := range pending {
 			body[i] = o.s.addBody()
 		}
-		reply, err := c.Link().AddBulk(body, atomic)
+		reply, err := c.Link().AddBulk(body, false)
 		linksChanged(c)
 		if bulk.Transient(reply, err) {
 			if !bulk.Unprocessed(reply, err) {
@@ -538,21 +540,18 @@ func createBatch(c *api.Clientset, batch []op, atomic bool, existing *remote, cr
 				continue
 			}
 		}
-		failed := false
 		for i, res := range lost {
 			if _, ok := created[rest[i].key]; ok {
 				continue
 			}
 			switch {
 			case res.Failed():
-				failed = true
 				errs.Add("link %s: %s", rest[i].key, res.Error())
 			case res.Skipped:
 				errs.Add("link %s: not created because another link in the same request failed", rest[i].key)
+			default:
+				errs.Add("link %s: not created, the controller rolled the request back", rest[i].key)
 			}
-		}
-		if atomic && failed {
-			return errs.Err()
 		}
 		return nil
 	}
@@ -597,70 +596,43 @@ func resourceCreate(d *schema.ResourceData, m interface{}) error {
 	if err != nil {
 		return err
 	}
-	var conflicts bulk.Errors
+	var errs bulk.Errors
+	ops := make([]op, 0, len(keys))
 	for _, k := range keys {
 		if l, ok := existing.byKey[k]; ok {
 			_, id := existing.canonicalID(l)
-			conflicts.Add("link %s already exists (id %d); import it or remove it from the configuration", k, id)
+			errs.Add("link %s already exists (id %d); import it or remove it from the configuration", k, id)
+			continue
 		}
-	}
-	if err := conflicts.Err(); err != nil {
-		return err
-	}
-
-	ops := make([]op, 0, len(keys))
-	for _, k := range keys {
 		ops = append(ops, op{key: k, s: desired[k]})
 	}
 
 	created := map[string]int{}
-	var errs bulk.Errors
-	size := bulk.BatchSize(d)
-	if failed, err := create(c, ops, size, true, existing, created, &errs); err != nil {
-		return rollbackCreate(d, c, desired, keys, created, failed, existing, size, err)
-	}
-
-	d.SetId(bulk.NewID("linkbulk"))
-	return save(d, desired, created, keys)
-}
-
-func rollbackCreate(d *schema.ResourceData, c *api.Clientset, desired map[string]*spec, keys []string, created map[string]int, failed []op, existing *remote, size int, cause error) error {
-	left := map[string]int{}
-	for k, id := range created {
-		left[k] = id
-	}
-	var errs bulk.Errors
-	remove(c, left, size, &errs)
-	var probe []op
-	for _, o := range failed {
-		if _, ok := created[o.key]; !ok {
-			probe = append(probe, o)
+	create(c, ops, bulk.BatchSize(d), existing, created, &errs)
+	failure := errs.Err()
+	if len(created) == 0 {
+		if failure == nil {
+			return fmt.Errorf("no link was created")
 		}
+		return failure
 	}
-	stray := map[string]int{}
-	if len(probe) > 0 {
-		adopt(c, probe, existing, stray, 1)
-	}
-	total := len(created) + len(stray)
-	if total == 0 {
-		return cause
-	}
-	remove(c, stray, size, &errs)
-	for k, id := range stray {
-		left[k] = id
-	}
-	if len(left) == 0 {
-		return fmt.Errorf("%s\n\nThe %d link(s) created before the failure were deleted again.", cause, total)
-	}
+
 	kept := map[string]*spec{}
-	for k := range left {
+	for k := range created {
 		kept[k] = desired[k]
 	}
 	d.SetId(bulk.NewID("linkbulk"))
-	if err := save(d, kept, left, keys); err != nil {
+	if err := save(d, kept, created, keys); err != nil {
 		return err
 	}
-	return fmt.Errorf("%s\n\n%d link(s) created before the failure could not be deleted again and are kept in the state:\n%s", cause, len(left), errs.Err())
+	if failure == nil {
+		return nil
+	}
+	return fmt.Errorf("%s\n\n%d of %d link(s) were created and are kept in the state. "+
+		"Because the create failed, Terraform marks this resource as tainted: run `terraform untaint` on it "+
+		"before the next apply so that apply only adds the %d missing link(s); otherwise the next apply "+
+		"deletes and re-creates every link of this resource.",
+		failure, len(created), len(keys), len(keys)-len(created))
 }
 
 func remove(c *api.Clientset, ids map[string]int, size int, errs *bulk.Errors) {
@@ -853,9 +825,7 @@ func resourceUpdate(d *schema.ResourceData, m interface{}) error {
 				fresh = append(fresh, o)
 			}
 			created := map[string]int{}
-			if _, err := create(c, fresh, size, false, existing, created, &errs); err != nil {
-				errs.Add("%s", err)
-			}
+			create(c, fresh, size, existing, created, &errs)
 			for _, o := range fresh {
 				if id, ok := created[o.key]; ok {
 					state[o.key] = o.s
